@@ -24,6 +24,9 @@ public final class MetadataKeys {
   /** The repository the artifact was produced from (e.g. {@code qits-githost}). */
   public static final String GIT_REPOSITORY_NAME = "git.repository.name";
 
+  /** The file's path inside its source repository (ci-baselines). */
+  public static final String PATH = "qits.path";
+
   /** Half of the golden pairing key: which logical user flow was recorded. */
   public static final String USERFLOW_NAME = "qits.userflow.name";
 

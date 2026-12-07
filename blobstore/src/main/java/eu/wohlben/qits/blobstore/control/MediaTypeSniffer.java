@@ -24,6 +24,13 @@ public final class MediaTypeSniffer {
     if (sniffed != null) {
       return sniffed;
     }
+    // Text baselines (HTML freezes, JSON manifests) are claimed as such; an HTML page may embed an
+    // inline <svg> and must not be re-detected as an SVG image. Either way the result is only
+    // accepted by a profile that lists the type.
+    String claimedType = normalize(claimed);
+    if ("text/html".equals(claimedType) || "application/json".equals(claimedType)) {
+      return claimedType;
+    }
     // No binary signature. SVG is XML text — accept it if the head looks like XML/SVG, so a lying
     // "image/png" header on actual SVG bytes still can't masquerade as PNG.
     if (looksLikeSvg(head)) {
@@ -51,6 +58,10 @@ public final class MediaTypeSniffer {
     // ISO base media (mp4): a 'ftyp' box marker at offset 4.
     if (b.length >= 8 && b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p') {
       return "video/mp4";
+    }
+    // WOFF2 font: 'wOF2'.
+    if (startsWith(b, 'w', 'O', 'F', '2')) {
+      return "font/woff2";
     }
     return null;
   }

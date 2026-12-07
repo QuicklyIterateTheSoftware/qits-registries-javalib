@@ -24,7 +24,9 @@ class RepositoryTypeProfilesTest extends ArtifactsTestSupport {
   void theCoreShipsTheTwoCiProfilesAndNamesNoPackageFormat() {
     // The point of the split: npm, maven and OCI profiles live in qits-registries, so a build of
     // this lib alone knows only the two types it enforces itself.
-    assertEquals(Set.of(CiScreenshotsProfile.KEY, CiVideosProfile.KEY), repositoryTypes.keys());
+    assertEquals(
+        Set.of(CiScreenshotsProfile.KEY, CiVideosProfile.KEY, CiBaselinesProfile.KEY),
+        repositoryTypes.keys());
   }
 
   @Test
@@ -59,6 +61,20 @@ class RepositoryTypeProfilesTest extends ArtifactsTestSupport {
         RepositoryTypeProfile.keyOfWireName(" CI_SCREENSHOTS "),
         "tolerant of the stored form itself, as the enum's fromWire was");
     assertEquals(CiScreenshotsProfile.KEY, repositoryTypes.requireWireName("ci-screenshots").key());
+  }
+
+  @Test
+  void ciBaselinesResolvesByKeyAndWireForm() {
+    assertEquals("CI_BASELINES", CiBaselinesProfile.KEY);
+    assertEquals("ci-baselines", RepositoryTypeProfile.wireNameOf(CiBaselinesProfile.KEY));
+    assertEquals(CiBaselinesProfile.KEY, repositoryTypes.requireWireName("ci-baselines").key());
+    RepositoryTypeProfile p = repositoryTypes.require(CiBaselinesProfile.KEY);
+    assertTrue(p.allowsValidatedUploads());
+    assertEquals(
+        Set.of("image/png", "text/html", "application/json", "font/woff2"),
+        p.allowedMediaTypes());
+    assertEquals(Set.of("git.repository.name", "qits.path"), p.requiredMetadataKeys());
+    assertEquals(64L * 1024 * 1024, p.maxBytes());
   }
 
   @Test
