@@ -30,10 +30,12 @@ import org.jboss.logging.Logger;
  *
  * <p><b>The one thing that must not be got wrong is backpressure.</b> The database answers far
  * faster than a client on a slow link reads, so a loop that wrote without looking would queue the
- * whole blob in Netty's buffers — a gigabyte layer, in heap, per slow puller. So: one {@link
- * WriteStream#writeQueueFull()} check after every write, and the thread parks on {@link
- * WriteStream#drainHandler} until the socket has moved the bytes. The blob's peak cost is one read
- * buffer plus whatever Netty holds below its own watermark, whatever the blob's size.
+ * whole blob in Netty's buffers — a gigabyte layer, in heap, per slow puller. So the thread parks
+ * while more than {@link BackpressuredOutputStream#IN_FLIGHT} bytes are written but not yet on the
+ * socket, counted by the writes' own completions, and while the response's write queue is full.
+ * {@code writeQueueFull()} alone was not enough (qits-3558): it does not see writes still queued
+ * for a busy event loop. The blob's peak cost is one read buffer plus that window, whatever the
+ * blob's size and the client's speed.
  *
  * <p>Parking is what makes a dead connection matter: nothing will ever drain, so the wait is bounded
  * by {@code qits.artifacts.blob-send-drain-timeout} and a failed write wakes it at once. Either way
@@ -72,12 +74,13 @@ public class BlobSender {
   /**
    * Streams the blob's bytes into {@code response} and ends it.
    *
-   * <p>Returns only when the client has taken every byte, or when the send was abandoned — an
-   * abandoned send is logged at debug and closes the connection, because a client that went away
-   * mid-pull is ordinary traffic, not an incident.
+   * <p>Returns only when the client has taken every byte, or when the send was abandoned. An
+   * abandoned send closes the connection and is logged with its cause: at INFO when the client
+   * went away or stopped reading, which is ordinary traffic, and at WARN with the stack for any
+   * other failure, so a failure on the response path is never silent (qits-3558).
    *
-   * @param what how this blob is named in the debug log, in the caller's own terms ({@code "npm
-   *     tarball left-pad@1.3.0"}), never a bare digest a reader would have to trace back
+   * @param what how this blob is named in the log, in the caller's own terms ({@code "npm tarball
+   *     left-pad@1.3.0"}), never a bare digest a reader would have to trace back
    * @throws eu.wohlben.qits.blobstore.error.NotFoundException there is no such blob — thrown before
    *     anything is written, so the caller's error handler can still answer it
    */
@@ -87,11 +90,50 @@ public class BlobSender {
       pump(response, bytes, drainTimeout);
       response.end();
     } catch (IOException | RuntimeException aborted) {
-      LOG.debugf(aborted, "%s: send aborted after %d bytes", what, response.bytesWritten());
+      logAborted(what, response.bytesWritten(), aborted);
       if (!response.ended()) {
         response.close();
       }
     }
+  }
+
+  /**
+   * Logs a send that did not finish. A client that went away or stopped reading is INFO, one line
+   * with the cause; anything else is WARN with the stack.
+   */
+  public static void logAborted(String what, long bytes, Throwable aborted) {
+    if (aborted instanceof SendAborted && clientWentAway(aborted.getCause())) {
+      LOG.infof(
+          "%s: send aborted after %d bytes: %s%s",
+          what,
+          bytes,
+          aborted.getMessage(),
+          aborted.getCause() == null ? "" : " (" + aborted.getCause() + ")");
+    } else {
+      LOG.warnf(aborted, "%s: send failed after %d bytes", what, bytes);
+    }
+  }
+
+  /** Whether a send's cause is the client's doing: it hung up, or it read nothing for too long. */
+  private static boolean clientWentAway(Throwable cause) {
+    if (cause == null) {
+      return true; // the drain timeout: the client stopped reading
+    }
+    for (Throwable t = cause; t != null; t = t.getCause()) {
+      if (t instanceof io.vertx.core.http.HttpClosedException
+          || t instanceof java.nio.channels.ClosedChannelException
+          || t instanceof io.vertx.core.VertxException
+              && "Connection was closed".equals(t.getMessage())) {
+        return true;
+      }
+      if (t instanceof IOException io
+          && io.getMessage() != null
+          && (io.getMessage().contains("Broken pipe")
+              || io.getMessage().contains("Connection reset"))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -109,11 +151,11 @@ public class BlobSender {
       throws IOException {
     // The parking itself lives in BackpressuredOutputStream, shared with the npm packument stream.
     BackpressuredOutputStream stream = new BackpressuredOutputStream(out, drainTimeout);
-    byte[] chunk;
-    // readNBytes returns an exactly-sized fresh array, which Buffer.buffer wraps without copying —
-    // so a reused scratch array would be handed to Netty and then overwritten under it.
-    while ((chunk = in.readNBytes(READ_SIZE)).length > 0) {
-      stream.writeChunk(chunk);
+    // writeChunk copies into the buffer it hands over, so one scratch array serves the whole blob.
+    byte[] chunk = new byte[READ_SIZE];
+    int read;
+    while ((read = in.readNBytes(chunk, 0, READ_SIZE)) > 0) {
+      stream.writeChunk(chunk, read);
     }
     stream.flush();
     return stream.bytesSent();

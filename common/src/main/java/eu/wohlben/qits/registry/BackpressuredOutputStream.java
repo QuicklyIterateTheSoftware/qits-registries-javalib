@@ -1,24 +1,37 @@
 package eu.wohlben.qits.registry;
 
+import io.vertx.core.AsyncResult;
 import io.vertx.core.Handler;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.streams.WriteStream;
 import java.io.OutputStream;
 import java.time.Duration;
-import java.util.Arrays;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * {@link BlobSender}'s backpressure loop as an {@link OutputStream}, for a producer that writes
  * rather than one that is read from — a {@code JsonGenerator} streaming a document, say.
  *
- * <p>Same contract as the loop it came out of, and the same blocking worker thread: one {@link
- * WriteStream#writeQueueFull()} check after every write, a park on {@link WriteStream#drainHandler}
- * until the socket has moved the bytes, a park bounded by {@code drainTimeout}, and a failed write
- * waking it at once. Small writes are gathered into chunks of {@code chunkSize}, so the write queue
- * sees a few large buffers rather than a generator's every few bytes.
+ * <p>It runs on a blocking worker thread and parks that thread whenever the client is behind.
+ * Small writes are gathered into chunks of {@code chunkSize}, so the write queue sees a few large
+ * buffers rather than a generator's every few bytes.
+ *
+ * <p><b>What bounds the memory is its own count of bytes in flight</b>: bytes handed to {@code out}
+ * whose write has not completed yet. A write completes when Netty has handed its bytes to the
+ * socket, so this count covers every place a written chunk can wait. When it is above {@link
+ * #IN_FLIGHT}, the thread parks until a write completes. {@link WriteStream#writeQueueFull()} is
+ * not enough on its own (qits-3558): a write from a worker thread first waits as a task in the
+ * event loop's queue, and Netty's channel writability does not count it there. Behind a busy
+ * event loop (TLS for many connections, a garbage collection), a worker that only checks {@code
+ * writeQueueFull()} keeps writing at the database's speed, and the queued chunks fill the heap.
+ * {@code writeQueueFull()} is still respected, and a drain still wakes a parked thread.
+ *
+ * <p>The wait is bounded by {@code drainTimeout}: when no write completes and no drain comes for
+ * that long, the client is taken to have stopped reading. A failed write wakes the wait at once.
  *
  * <p>It never ends or closes {@code out}: {@link #close()} only flushes. Ending is the caller's,
  * because only the caller knows whether what was written is the whole answer — a failed producer
@@ -28,14 +41,25 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public final class BackpressuredOutputStream extends OutputStream {
 
+  /**
+   * The most bytes one transfer may have handed to {@code out} and not yet seen written: eight
+   * 64 KiB chunks. Enough to keep the socket busy, and small next to a worker's other costs.
+   */
+  static final long IN_FLIGHT = 8L * BlobSender.READ_SIZE;
+
   private final WriteStream<Buffer> out;
   private final Duration drainTimeout;
-  private final int chunkSize;
   private final AtomicReference<Throwable> failure = new AtomicReference<>();
-  private final AtomicReference<CountDownLatch> parked = new AtomicReference<>();
-  private final Handler<Throwable> died;
+  private final AtomicLong inFlight = new AtomicLong();
 
-  private byte[] pending;
+  /** Counts completions, drains and failures: anything that may let a parked thread go on. */
+  private final AtomicLong progress = new AtomicLong();
+
+  private final ReentrantLock lock = new ReentrantLock();
+  private final Condition moved = lock.newCondition();
+  private final Handler<Void> drained = ignored -> wake();
+
+  private final byte[] pending;
   private int count;
   private long sent;
 
@@ -46,24 +70,13 @@ public final class BackpressuredOutputStream extends OutputStream {
   BackpressuredOutputStream(WriteStream<Buffer> out, Duration drainTimeout, int chunkSize) {
     this.out = out;
     this.drainTimeout = drainTimeout;
-    this.chunkSize = chunkSize;
     this.pending = new byte[chunkSize];
-    this.died =
-        thrown -> {
-          failure.compareAndSet(null, thrown);
-          CountDownLatch waiting = parked.get();
-          if (waiting != null) {
-            // A write that failed while this thread was parked: nothing will drain now, so end the
-            // wait here instead of at the timeout.
-            waiting.countDown();
-          }
-        };
   }
 
   @Override
   public void write(int b) {
     pending[count++] = (byte) b;
-    if (count == chunkSize) {
+    if (count == pending.length) {
       sendPending();
     }
   }
@@ -71,12 +84,12 @@ public final class BackpressuredOutputStream extends OutputStream {
   @Override
   public void write(byte[] bytes, int offset, int length) {
     while (length > 0) {
-      int taken = Math.min(length, chunkSize - count);
+      int taken = Math.min(length, pending.length - count);
       System.arraycopy(bytes, offset, pending, count, taken);
       count += taken;
       offset += taken;
       length -= taken;
-      if (count == chunkSize) {
+      if (count == pending.length) {
         sendPending();
       }
     }
@@ -86,8 +99,7 @@ public final class BackpressuredOutputStream extends OutputStream {
   @Override
   public void flush() {
     if (count > 0) {
-      writeChunk(Arrays.copyOf(pending, count));
-      count = 0;
+      sendPending();
     }
     raise();
   }
@@ -104,52 +116,92 @@ public final class BackpressuredOutputStream extends OutputStream {
   }
 
   /**
-   * Writes one chunk as one buffer, parking this thread if that filled the write queue.
-   *
-   * <p>The array is handed over, not copied: {@link Buffer#buffer(byte[])} wraps it, so the caller
-   * must not touch it again.
+   * Writes {@code length} bytes of {@code chunk} as one buffer, then parks this thread while the
+   * client is behind. The bytes are copied into the buffer, so the caller may reuse the array.
    */
-  void writeChunk(byte[] chunk) {
+  void writeChunk(byte[] chunk, int length) {
     raise();
-    out.write(Buffer.buffer(chunk)).onFailure(died);
-    sent += chunk.length;
-    if (out.writeQueueFull()) {
-      awaitDrain();
-    }
+    Buffer buffer = Buffer.buffer(length);
+    buffer.appendBytes(chunk, 0, length);
+    inFlight.addAndGet(length);
+    out.write(buffer).onComplete(completed(length));
+    sent += length;
+    awaitRoom();
   }
 
   private void sendPending() {
-    byte[] full = pending;
-    pending = new byte[chunkSize];
+    int length = count;
     count = 0;
-    writeChunk(full);
+    writeChunk(pending, length);
   }
 
-  /** Parks until the write queue has room again. */
-  private void awaitDrain() {
-    CountDownLatch drained = new CountDownLatch(1);
-    parked.set(drained);
-    out.drainHandler(ignored -> drained.countDown());
+  private Handler<AsyncResult<Void>> completed(int length) {
+    return result -> {
+      inFlight.addAndGet(-length);
+      if (result.failed()) {
+        failure.compareAndSet(null, result.cause());
+      }
+      wake();
+    };
+  }
+
+  private void wake() {
+    progress.incrementAndGet();
+    lock.lock();
     try {
-      // Vert.x calls a drain handler on the transition, not on the state — so a queue that emptied
-      // between the caller's check and the line above would never call this one. Re-reading the
-      // state now that the handler is installed is what closes that window.
-      if (out.writeQueueFull() && failure.get() == null && !await(drained)) {
-        throw new BlobSender.SendAborted("the client read nothing for " + drainTimeout, null);
+      moved.signalAll();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
+   * Parks while too much is in flight, or while {@code out} says its queue is full. Every wait is
+   * for progress: a completed write, a drain, or a failure. No progress for {@code drainTimeout}
+   * ends the send.
+   */
+  private void awaitRoom() {
+    out.drainHandler(drained);
+    try {
+      long deadline = System.nanoTime() + drainTimeout.toNanos();
+      while (true) {
+        long seen = progress.get();
+        raise();
+        // A drain handler is called on the transition, not on the state, so the state is read
+        // again after the handler is installed and after every wake.
+        boolean full = out.writeQueueFull();
+        if (inFlight.get() <= IN_FLIGHT && !full) {
+          return;
+        }
+        if (!awaitProgress(seen, deadline)) {
+          throw new BlobSender.SendAborted("the client read nothing for " + drainTimeout, null);
+        }
+        if (progress.get() != seen) {
+          deadline = System.nanoTime() + drainTimeout.toNanos();
+        }
       }
     } finally {
-      parked.set(null);
       out.drainHandler(null);
     }
-    raise();
   }
 
-  private boolean await(CountDownLatch drained) {
+  /** Waits until {@link #progress} moves past {@code seen}; false when the deadline passed first. */
+  private boolean awaitProgress(long seen, long deadline) {
+    lock.lock();
     try {
-      return drained.await(drainTimeout.toMillis(), TimeUnit.MILLISECONDS);
+      while (progress.get() == seen) {
+        long left = deadline - System.nanoTime();
+        if (left <= 0) {
+          return false;
+        }
+        moved.awaitNanos(Math.min(left, TimeUnit.SECONDS.toNanos(1)));
+      }
+      return true;
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       throw new BlobSender.SendAborted("interrupted waiting for the client to read", interrupted);
+    } finally {
+      lock.unlock();
     }
   }
 

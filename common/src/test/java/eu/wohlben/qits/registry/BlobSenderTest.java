@@ -118,6 +118,31 @@ class BlobSenderTest {
         "a failed write must wake the park it happened under");
   }
 
+  @Test
+  @DisplayName(
+      "writes the event loop has not taken yet count: the sender parks at its in-flight window even"
+          + " while the write queue says it has room (qits-3558)")
+  void writesNotYetWrittenStopTheSender() throws Exception {
+    // The live failure: a worker's write waits as a task for a busy event loop, and Netty's
+    // writability does not see it, so writeQueueFull() stays false while the heap fills.
+    TestSink sink = new TestSink();
+    sink.holdWrites = true;
+    CountingStream source = new CountingStream(blobOf(64 * BlobSender.READ_SIZE));
+
+    Sending sending = Sending.start(sink, source, PATIENT);
+    awaitWritten(sink, (int) (BackpressuredOutputStream.IN_FLIGHT / BlobSender.READ_SIZE) + 1);
+    Thread.sleep(100);
+
+    long window = BackpressuredOutputStream.IN_FLIGHT + BlobSender.READ_SIZE;
+    assertTrue(
+        source.read <= window,
+        "the sender read " + source.read + " bytes ahead of the socket; the window is " + window);
+
+    sink.completeHeldWrites();
+    sending.readEverything(sink);
+    assertEquals(64L * BlobSender.READ_SIZE, sending.sent());
+  }
+
   // --- fixtures ---------------------------------------------------------------------------------
 
   private static byte[] blobOf(int size) {
@@ -244,6 +269,14 @@ class BlobSenderTest {
       Handler<Void> waiting = drainHandler;
       if (waiting != null) {
         waiting.handle(null);
+      }
+    }
+
+    /** The socket taking every write handed over so far, and each one written from now on. */
+    void completeHeldWrites() {
+      holdWrites = false;
+      synchronized (held) {
+        held.forEach(Promise::tryComplete);
       }
     }
 
