@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -71,7 +72,15 @@ final class StubNpmRegistry {
       throw new IllegalStateException("could not start the stub npm registry", e);
     }
     server.createContext("/", this::handle);
-    server.setExecutor(null);
+    // A thread per exchange, so concurrent proxy misses really are concurrent upstream reads rather
+    // than a queue behind the server's single dispatcher thread.
+    server.setExecutor(
+        Executors.newCachedThreadPool(
+            task -> {
+              Thread thread = new Thread(task, "stub-npm-registry");
+              thread.setDaemon(true);
+              return thread;
+            }));
     server.start();
     baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
     System.setProperty(ANCHOR, baseUrl);
@@ -138,6 +147,14 @@ final class StubNpmRegistry {
     document.put("_upstream", "stub"); // a marker no rewrite may drop
 
     control("packument", Map.of("X-Package", name), encode(document));
+  }
+
+  /**
+   * Publishes an arbitrary packument body upstream, verbatim — for documents no {@link TinyPackage}
+   * describes: a very large one, or one that is not a JSON object at all.
+   */
+  void hostDocument(String name, byte[] document) {
+    control("packument", Map.of("X-Package", name), document);
   }
 
   // --- the server -------------------------------------------------------------------------------

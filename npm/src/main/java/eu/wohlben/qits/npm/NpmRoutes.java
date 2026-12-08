@@ -1,5 +1,7 @@
 package eu.wohlben.qits.npm;
 
+import com.fasterxml.jackson.core.JsonGenerator;
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -10,6 +12,7 @@ import eu.wohlben.qits.artifacts.control.NpmPackagesProfile;
 import eu.wohlben.qits.artifacts.control.NpmProxyProfile;
 import eu.wohlben.qits.artifacts.control.NpmRegistryService;
 import eu.wohlben.qits.artifacts.error.NpmException;
+import eu.wohlben.qits.registry.BackpressuredOutputStream;
 import eu.wohlben.qits.registry.BlobSender;
 import eu.wohlben.qits.registry.ContentHashLedger;
 import io.quarkus.runtime.configuration.MemorySize;
@@ -28,7 +31,9 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -96,6 +101,10 @@ public class NpmRoutes {
 
   @ConfigProperty(name = "qits.artifacts.npm.max-publish-size", defaultValue = "32M")
   MemorySize maxPublishSize;
+
+  /** BlobSender's drain timeout, for the proxied packument stream: the same slow-client ceiling. */
+  @ConfigProperty(name = "qits.artifacts.blob-send-drain-timeout", defaultValue = "PT1M")
+  Duration drainTimeout;
 
   /**
    * A SECOND mount the npm wire also answers on, beside {@link NpmPaths#BASE} — the maven {@code
@@ -258,21 +267,20 @@ public class NpmRoutes {
     NpmPackageName pkg = packageOf(rc);
     String tarballBase = externalBase(rc, mount, repository);
 
-    ObjectNode document;
     if (NpmProxyProfile.KEY.equals(type)) {
-      document = NpmPackuments.rewritten(upstream.packument(repository, pkg), pkg, tarballBase);
-    } else {
-      List<NpmRegistryService.StoredVersion> versions =
-          registry.listVersions(repository, pkg.full());
-      if (versions.isEmpty()) {
-        // The npm CLI reads this as "not published yet" and proceeds, which is exactly what a first
-        // publish needs it to do.
-        throw new NpmException(404, "no such package: " + pkg.full());
-      }
-      document =
-          NpmPackuments.hosted(
-              json, pkg, versions, registry.distTags(repository, pkg.full()), tarballBase);
+      serveProxiedPackument(rc, repository, pkg, tarballBase, withBody);
+      return;
     }
+
+    List<NpmRegistryService.StoredVersion> versions = registry.listVersions(repository, pkg.full());
+    if (versions.isEmpty()) {
+      // The npm CLI reads this as "not published yet" and proceeds, which is exactly what a first
+      // publish needs it to do.
+      throw new NpmException(404, "no such package: " + pkg.full());
+    }
+    ObjectNode document =
+        NpmPackuments.hosted(
+            json, pkg, versions, registry.distTags(repository, pkg.full()), tarballBase);
 
     byte[] body = document.toString().getBytes(StandardCharsets.UTF_8);
     HttpServerResponse response =
@@ -284,6 +292,85 @@ public class NpmRoutes {
       return;
     }
     response.end(Buffer.buffer(body));
+  }
+
+  /**
+   * The proxy's packument: upstream's stored document streamed to the client with its tarball URLs
+   * rewritten on the way through, never held as a tree or as a second copy (see {@link
+   * NpmPackuments#rewrite}). The packument permit is held from before the document is loaded until
+   * the last byte is handed to the socket.
+   *
+   * <p>So there is no {@code Content-Length}: the length is known only once the rewrite is done, and
+   * a GET answers chunked. HEAD answers the same head — after the same lookup, so it still 404s and
+   * 502s as GET would — and skips the rewrite.
+   *
+   * <p>Whether the document is a JSON object is decided from its first token, before the head goes
+   * out. A failure after that has no status left to send, so the connection is closed rather than
+   * ended: a chunked body that stops without its terminator is one no client mistakes for whole.
+   */
+  private void serveProxiedPackument(
+      RoutingContext rc,
+      String repository,
+      NpmPackageName pkg,
+      String tarballBase,
+      boolean withBody) {
+    try (NpmUpstream.PackumentLease lease = upstream.openPackument(repository, pkg)) {
+      JsonParser parser = NpmPackuments.openObject(json, lease.document());
+      try {
+        HttpServerResponse response =
+            rc.response()
+                .putHeader(HttpHeaders.CONTENT_TYPE, "application/json; charset=utf-8")
+                .setChunked(true);
+        if (!withBody) {
+          response.end();
+          return;
+        }
+        streamRewritten(response, parser, pkg, tarballBase);
+      } finally {
+        NpmPackuments.closeQuietly(parser);
+      }
+    }
+  }
+
+  private void streamRewritten(
+      HttpServerResponse response, JsonParser parser, NpmPackageName pkg, String tarballBase) {
+    // Chunks under the client's backpressure on this worker thread, as BlobSender sends a tarball:
+    // a slow reader parks the rewrite rather than letting the document pile up in Netty's buffers.
+    BackpressuredOutputStream out = new BackpressuredOutputStream(response, drainTimeout);
+    try {
+      JsonGenerator generator = json.getFactory().createGenerator(out);
+      // Closing must neither close the response nor balance the brackets of a half-written
+      // document into something that parses: on failure the generator is simply dropped.
+      generator.disable(JsonGenerator.Feature.AUTO_CLOSE_TARGET);
+      generator.disable(JsonGenerator.Feature.AUTO_CLOSE_JSON_CONTENT);
+      NpmPackuments.rewrite(parser, generator, pkg, tarballBase);
+      generator.close();
+      out.flush();
+      response.end();
+    } catch (BlobSender.SendAborted gone) {
+      // The client went away mid-document: ordinary traffic, as for a tarball.
+      LOG.debugf(gone, "npm packument %s: send aborted after %d bytes", pkg.full(), out.bytesSent());
+      closeUnlessEnded(response);
+    } catch (IOException | RuntimeException failed) {
+      if (!response.headWritten()) {
+        // Nothing has gone out yet, so this can still be an answer.
+        throw failed instanceof RuntimeException unchecked
+            ? unchecked
+            : new NpmException(502, NpmPackuments.NOT_JSON);
+      }
+      LOG.warnf(
+          failed,
+          "npm packument %s: failed after %d bytes; closing the connection",
+          pkg.full(),
+          out.bytesSent());
+      closeUnlessEnded(response);
+    }
+  }
+
+  private static void closeUnlessEnded(HttpServerResponse response) {
+    if (!response.ended()) {
+      response.close();
+    }
   }
 
   // --- dist-tags --------------------------------------------------------------------------------
@@ -298,7 +385,8 @@ public class NpmRoutes {
    * <p><b>A proxy answers from upstream's document</b> rather than from this database. Tag rows are
    * written by publishes, and a pull-through cache has none — answering {@code {}} would say "this
    * package has no tags" about a package that does, which is worse than not serving the route. The
-   * packument handler already resolves a proxied package this way; this is the same call.
+   * packument handler already resolves a proxied package this way; this is the same lookup, under
+   * the same permit, reading only {@code dist-tags} out of the document.
    */
   private void serveDistTags(RoutingContext rc) {
     String repository = rc.pathParam("repository");
@@ -307,10 +395,7 @@ public class NpmRoutes {
 
     Map<String, String> tags = new LinkedHashMap<>();
     if (NpmProxyProfile.KEY.equals(type)) {
-      JsonNode declared = upstream.packument(repository, pkg).path("dist-tags");
-      for (Map.Entry<String, JsonNode> entry : declared.properties()) {
-        tags.put(entry.getKey(), entry.getValue().asText());
-      }
+      tags.putAll(upstream.distTags(repository, pkg));
     } else {
       if (registry.listVersions(repository, pkg.full()).isEmpty()) {
         // Same 404 the packument gives, and for the same reason: npm reads it as "not published

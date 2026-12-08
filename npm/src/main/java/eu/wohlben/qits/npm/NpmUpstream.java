@@ -8,6 +8,7 @@ import eu.wohlben.qits.artifacts.control.NpmRegistryService;
 import eu.wohlben.qits.artifacts.error.NpmException;
 import eu.wohlben.qits.http.RawHttpClient;
 import io.quarkus.runtime.configuration.MemorySize;
+import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import java.io.InputStream;
@@ -17,7 +18,10 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 
@@ -35,6 +39,12 @@ import org.jboss.logging.Logger;
  *       and cached forever. It streams through {@link BlobStore#stage} — hashing while streaming,
  *       for free — so a large package never materialises in heap.
  * </ul>
+ *
+ * <p>A packument is the one thing here that does sit in heap, as the String the cache column holds,
+ * and npmjs' largest run to tens of megabytes. Every proxied read of one therefore happens under a
+ * {@link PackumentLease}: a permit from a small fair semaphore, taken before the document is loaded
+ * and given back when its reader is done with it, so concurrent installs queue rather than multiply
+ * that cost past the heap.
  *
  * <p><b>Nothing here verifies upstream's hashes, deliberately.</b> The packument we re-emit carries
  * upstream's {@code integrity} unmodified, and the client verifies the bytes against it end to end —
@@ -82,19 +92,127 @@ public class NpmUpstream {
   MemorySize maxTarballSize;
 
   /**
-   * The upstream packument for this package, from cache when fresh and from upstream otherwise.
+   * How many proxied packuments may be in memory at once, process-wide. Each one is held as a
+   * String for as long as it is being served or searched, and the largest npmjs documents run to
+   * tens of megabytes — so without a bound, a handful of concurrent installs touching vite and
+   * typescript is enough to exhaust a native image's heap. Callers over the bound wait their turn;
+   * nothing is refused.
+   */
+  @ConfigProperty(name = "qits.artifacts.npm.proxy.packument-concurrency", defaultValue = "4")
+  int packumentConcurrency;
+
+  /** Fair, so a waiter is served in arrival order rather than starved by later arrivals. */
+  private Semaphore packumentPermits;
+
+  /**
+   * Whether this thread already holds a permit. Every caller takes exactly one at its own edge, but
+   * a nested take on one thread would wait on itself forever once the bound is reached, so a lease
+   * opened inside another one rides on it instead.
+   */
+  private final ThreadLocal<Boolean> holdingPermit = new ThreadLocal<>();
+
+  private final AtomicInteger permitsHeld = new AtomicInteger();
+  private final AtomicInteger peakPermitsHeld = new AtomicInteger();
+
+  @PostConstruct
+  void createPermits() {
+    packumentPermits = new Semaphore(Math.max(1, packumentConcurrency), true);
+  }
+
+  /**
+   * One proxied packument document, held under a permit until {@link #close()}. Its holder must
+   * close it once the document is no longer needed — for a GET, once the response is written.
+   */
+  public final class PackumentLease implements AutoCloseable {
+
+    private final boolean owned;
+    private boolean closed;
+    private String document;
+
+    private PackumentLease(boolean owned) {
+      this.owned = owned;
+    }
+
+    /** Upstream's document verbatim: the {@code dist.tarball} rewrite is the server's job. */
+    public String document() {
+      return document;
+    }
+
+    @Override
+    public void close() {
+      document = null;
+      if (owned && !closed) {
+        closed = true;
+        holdingPermit.remove();
+        permitsHeld.decrementAndGet();
+        packumentPermits.release();
+      }
+    }
+  }
+
+  /**
+   * The upstream packument for this package, from cache when fresh and from upstream otherwise,
+   * under a packument permit taken <b>before</b> the document is loaded.
    *
    * <p>Returned <b>as upstream wrote it</b>: the {@code dist.tarball} rewrite happens in {@link
-   * NpmPackuments#rewritten} at serve time, because its target depends on the request, and because
+   * NpmPackuments#rewrite} at serve time, because its target depends on the request, and because
    * the original URLs are what {@link #fetchTarball} needs on a miss.
    */
-  public JsonNode packument(String repository, NpmPackageName pkg) {
+  public PackumentLease openPackument(String repository, NpmPackageName pkg) {
+    PackumentLease lease = new PackumentLease(acquirePermit());
+    try {
+      lease.document = loadPackument(repository, pkg);
+      return lease;
+    } catch (RuntimeException failed) {
+      lease.close();
+      throw failed;
+    }
+  }
+
+  /** The package's dist-tags, read out of upstream's document without parsing the rest of it. */
+  public Map<String, String> distTags(String repository, NpmPackageName pkg) {
+    try (PackumentLease lease = openPackument(repository, pkg)) {
+      return NpmPackuments.distTags(json, lease.document());
+    }
+  }
+
+  /** How many permits are held right now. */
+  int permitsHeld() {
+    return permitsHeld.get();
+  }
+
+  /** The most permits ever held at once since the last reset — what the concurrency suite reads. */
+  int peakPermitsHeld() {
+    return peakPermitsHeld.get();
+  }
+
+  void resetPeakPermitsHeld() {
+    peakPermitsHeld.set(permitsHeld.get());
+  }
+
+  private boolean acquirePermit() {
+    if (Boolean.TRUE.equals(holdingPermit.get())) {
+      return false;
+    }
+    try {
+      packumentPermits.acquire();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new NpmException(503, "interrupted waiting to read a packument");
+    }
+    holdingPermit.set(Boolean.TRUE);
+    peakPermitsHeld.accumulateAndGet(permitsHeld.incrementAndGet(), Math::max);
+    return true;
+  }
+
+  /** The caller holds a permit. */
+  private String loadPackument(String repository, NpmPackageName pkg) {
     Optional<NpmRegistryService.CachedPackument> cached =
         registry.findProxyPackument(repository, pkg.full());
 
     if (cached.isPresent()
         && cached.get().fetchedAt().isAfter(Instant.now().minus(packumentTtl))) {
-      return parse(cached.get().doc());
+      return cached.get().doc();
     }
 
     HttpRequest.Builder request = HttpRequest.newBuilder(packumentUri(pkg))
@@ -118,15 +236,15 @@ public class NpmUpstream {
 
     if (response.statusCode() == 304 && cached.isPresent()) {
       registry.touchProxyPackument(repository, pkg.full(), etagOf(response), Instant.now());
-      return parse(cached.get().doc());
+      return cached.get().doc();
     }
     if (response.statusCode() == 200) {
       String doc = response.body();
-      // Parsed before it is stored: a body that is not a packument must not become a cache entry
-      // that then serves for the whole TTL.
-      JsonNode parsed = parse(doc);
+      // Validated before it is stored: a body that is not JSON must not become a cache entry that
+      // then serves for the whole TTL. Scanned, not parsed into a tree — see NpmPackuments.
+      NpmPackuments.requireJson(json, doc);
       registry.storeProxyPackument(repository, pkg.full(), doc, etagOf(response), Instant.now());
-      return parsed;
+      return doc;
     }
     if (response.statusCode() == 404 && cached.isEmpty()) {
       throw new NpmException(404, "no such package upstream: " + pkg.full());
@@ -144,8 +262,13 @@ public class NpmUpstream {
   public NpmRegistryService.StoredVersion fetchTarball(
       String repository, NpmPackageName pkg, String version) {
 
-    JsonNode manifest = packument(repository, pkg).path("versions").path(version);
-    if (!manifest.isObject()) {
+    // The permit covers the packument read only, not the tarball download below: that streams
+    // into the blob store, and holding a permit through it would queue packuments behind tarballs.
+    JsonNode manifest;
+    try (PackumentLease lease = openPackument(repository, pkg)) {
+      manifest = NpmPackuments.versionManifest(json, lease.document(), version);
+    }
+    if (manifest == null) {
       throw new NpmException(404, "upstream has no " + pkg.full() + "@" + version);
     }
     JsonNode dist = manifest.path("dist");
@@ -214,11 +337,11 @@ public class NpmUpstream {
         .orElseThrow(() -> new NpmException(500, "the version just written is not readable back"));
   }
 
-  private JsonNode serveStaleOrFail(
+  private String serveStaleOrFail(
       Optional<NpmRegistryService.CachedPackument> cached, NpmPackageName pkg, Throwable why) {
     if (cached.isPresent()) {
       LOG.debugf(why, "npm proxy: serving %s stale — upstream unavailable", pkg.full());
-      return parse(cached.get().doc());
+      return cached.get().doc();
     }
     throw new NpmException(
         502, "upstream npm registry is unreachable and " + pkg.full() + " is not cached");
@@ -235,13 +358,5 @@ public class NpmUpstream {
 
   private static String etagOf(HttpResponse<?> response) {
     return response.headers().firstValue("etag").orElse(null);
-  }
-
-  private JsonNode parse(String doc) {
-    try {
-      return json.readTree(doc);
-    } catch (Exception e) {
-      throw new NpmException(502, "upstream returned a packument that is not JSON");
-    }
   }
 }

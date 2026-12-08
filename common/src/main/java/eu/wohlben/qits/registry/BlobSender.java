@@ -1,7 +1,6 @@
 package eu.wohlben.qits.registry;
 
 import eu.wohlben.qits.blobstore.control.BlobStore;
-import io.vertx.core.Handler;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpServerResponse;
 import io.vertx.core.streams.WriteStream;
@@ -10,9 +9,6 @@ import jakarta.inject.Inject;
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Duration;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 
@@ -111,76 +107,24 @@ public class BlobSender {
    */
   static long pump(WriteStream<Buffer> out, InputStream in, Duration drainTimeout)
       throws IOException {
-    AtomicReference<Throwable> failure = new AtomicReference<>();
-    AtomicReference<CountDownLatch> parked = new AtomicReference<>();
-    Handler<Throwable> died =
-        thrown -> {
-          failure.compareAndSet(null, thrown);
-          CountDownLatch waiting = parked.get();
-          if (waiting != null) {
-            // A write that failed while this thread was parked: nothing will drain now, so end the
-            // wait here instead of at the timeout.
-            waiting.countDown();
-          }
-        };
-
-    long sent = 0;
+    // The parking itself lives in BackpressuredOutputStream, shared with the npm packument stream.
+    BackpressuredOutputStream stream = new BackpressuredOutputStream(out, drainTimeout);
     byte[] chunk;
     // readNBytes returns an exactly-sized fresh array, which Buffer.buffer wraps without copying —
     // so a reused scratch array would be handed to Netty and then overwritten under it.
     while ((chunk = in.readNBytes(READ_SIZE)).length > 0) {
-      raise(failure);
-      out.write(Buffer.buffer(chunk)).onFailure(died);
-      sent += chunk.length;
-      if (out.writeQueueFull()) {
-        awaitDrain(out, drainTimeout, failure, parked);
-      }
+      stream.writeChunk(chunk);
     }
-    raise(failure);
-    return sent;
+    stream.flush();
+    return stream.bytesSent();
   }
 
-  /** Parks until the write queue has room again. */
-  private static void awaitDrain(
-      WriteStream<Buffer> out,
-      Duration drainTimeout,
-      AtomicReference<Throwable> failure,
-      AtomicReference<CountDownLatch> parked) {
-    CountDownLatch drained = new CountDownLatch(1);
-    parked.set(drained);
-    out.drainHandler(ignored -> drained.countDown());
-    try {
-      // Vert.x calls a drain handler on the transition, not on the state — so a queue that emptied
-      // between the caller's check and the line above would never call this one. Re-reading the
-      // state now that the handler is installed is what closes that window.
-      if (out.writeQueueFull() && failure.get() == null && !await(drained, drainTimeout)) {
-        throw new SendAborted("the client read nothing for " + drainTimeout, null);
-      }
-    } finally {
-      parked.set(null);
-      out.drainHandler(null);
-    }
-    raise(failure);
-  }
-
-  private static boolean await(CountDownLatch drained, Duration drainTimeout) {
-    try {
-      return drained.await(drainTimeout.toMillis(), TimeUnit.MILLISECONDS);
-    } catch (InterruptedException interrupted) {
-      Thread.currentThread().interrupt();
-      throw new SendAborted("interrupted waiting for the client to read", interrupted);
-    }
-  }
-
-  private static void raise(AtomicReference<Throwable> failure) {
-    Throwable thrown = failure.get();
-    if (thrown != null) {
-      throw new SendAborted("the connection failed mid-send", thrown);
-    }
-  }
-
-  /** A send that cannot finish: the connection is gone, or the client stopped reading. */
-  static final class SendAborted extends RuntimeException {
+  /**
+   * A send that cannot finish: the connection is gone, or the client stopped reading. Public so a
+   * caller streaming through {@link BackpressuredOutputStream} can tell a client that went away —
+   * ordinary traffic — from a failure of its own.
+   */
+  public static final class SendAborted extends RuntimeException {
 
     SendAborted(String message, Throwable cause) {
       super(message, cause);
