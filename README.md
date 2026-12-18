@@ -53,6 +53,12 @@ row per `.info`, `.mod` or `.zip` of a version), the maven split:
   cached; only the protocol's forms (`latest`, `lookup/<module>@<version>`, tiles) are forwarded.
   Every upstream URL is built segment by segment, percent-encoded, and must stay under its base.
 
+**`qits.artifacts.maven.proxy.upstream`** is the default upstream of every `MAVEN_PROXY` repository
+(`https://repo1.maven.org/maven2`). A repository can name its own with
+`qits.artifacts.maven.proxy.upstreams."<repository>"=<url>` (for example
+`upstreams."google"=https://maven.google.com`); one without an entry keeps using the default, so
+`central` is unchanged. Each repository resolves independently.
+
 **`qits.artifacts.go.internal-module-prefix`** is the platform's module prefix,
 `qits.<QITS_DOMAIN>`. It holds the platform domain, so this library never names it: the consuming
 service sets it from the domain the platform was bootstrapped with. Set, a hosted repository takes

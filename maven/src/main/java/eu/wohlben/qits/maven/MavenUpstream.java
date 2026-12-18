@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
+import org.eclipse.microprofile.config.Config;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 
@@ -56,6 +57,9 @@ public class MavenUpstream {
 
   private static final Logger LOG = Logger.getLogger(MavenUpstream.class);
 
+  /** The per-repository upstream map: {@code <prefix>."<repository>"=<url>}. */
+  static final String UPSTREAMS_PREFIX = "qits.artifacts.maven.proxy.upstreams.";
+
   /** Small XML from a CDN. Long enough for a slow link, short enough that a hang is bounded. */
   private static final Duration METADATA_TIMEOUT = Duration.ofSeconds(30);
 
@@ -83,6 +87,9 @@ public class MavenUpstream {
       defaultValue = "https://repo1.maven.org/maven2")
   String upstream;
 
+  /** Where the per-repository entries are looked up; see {@link #upstreamFor}. */
+  @Inject Config config;
+
   @ConfigProperty(name = "qits.artifacts.maven.proxy.metadata-ttl", defaultValue = "PT1H")
   Duration metadataTtl;
 
@@ -107,7 +114,7 @@ public class MavenUpstream {
     }
 
     HttpRequest.Builder request =
-        HttpRequest.newBuilder(uri(path)).timeout(METADATA_TIMEOUT).GET();
+        HttpRequest.newBuilder(uri(repository, path)).timeout(METADATA_TIMEOUT).GET();
     cached.ifPresent(
         entry -> {
           if (entry.etag() != null && !entry.etag().isBlank()) {
@@ -168,7 +175,7 @@ public class MavenUpstream {
     try {
       HttpResponse<InputStream> response =
           http.send(
-              HttpRequest.newBuilder(uri(path)).timeout(ARTIFACT_TIMEOUT).GET().build(),
+              HttpRequest.newBuilder(uri(repository, path)).timeout(ARTIFACT_TIMEOUT).GET().build(),
               HttpResponse.BodyHandlers.ofInputStream());
       if (response.statusCode() == 404) {
         // The one status that is not an upstream failure: upstream was asked and has no such path.
@@ -237,12 +244,27 @@ public class MavenUpstream {
     }
   }
 
-  private URI uri(String path) {
-    return URI.create(base() + "/" + path);
+  private URI uri(String repository, String path) {
+    return URI.create(base(repository) + "/" + path);
   }
 
-  private String base() {
-    return upstream.endsWith("/") ? upstream.substring(0, upstream.length() - 1) : upstream;
+  /**
+   * The upstream this repository's misses go to: its own entry under {@code
+   * qits.artifacts.maven.proxy.upstreams."<repository>"} when configured (a second proxy such as
+   * {@code google} pointing at {@code https://maven.google.com}), otherwise the single {@code
+   * qits.artifacts.maven.proxy.upstream} every repository used before — so {@code central} is
+   * unchanged.
+   */
+  String upstreamFor(String repository) {
+    return config
+        .getOptionalValue(UPSTREAMS_PREFIX + "\"" + repository + "\"", String.class)
+        .filter(url -> !url.isBlank())
+        .orElse(upstream);
+  }
+
+  private String base(String repository) {
+    String url = upstreamFor(repository);
+    return url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
   }
 
   private static byte[] bytes(String doc) {
